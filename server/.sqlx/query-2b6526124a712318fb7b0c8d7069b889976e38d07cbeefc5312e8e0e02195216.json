@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) AS \"n!: i64\" FROM images i\n           WHERE i.trashed_at IS NULL\n             AND NOT EXISTS (SELECT 1 FROM image_tags it WHERE it.image_id = i.id)",
+  "describe": {
+    "columns": [
+      {
+        "name": "n!: i64",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2b6526124a712318fb7b0c8d7069b889976e38d07cbeefc5312e8e0e02195216"
+}

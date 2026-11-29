@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM api_token_default_tags\n             WHERE name_key = ?1\n               AND token_id IN (SELECT token_id FROM api_token_default_tags WHERE name_key = ?2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "0cb247fc07075ab99eabf7c058f786d3af2b481e01c31c3cda36a9b92ea1f85f"
+}

@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) AS \"n!: i64\" FROM (\n               SELECT image_id FROM image_tags\n               WHERE image_id IN (SELECT value FROM json_each(?))\n               GROUP BY image_id HAVING COUNT(*) > ?)",
+  "describe": {
+    "columns": [
+      {
+        "name": "n!: i64",
+        "ordinal": 0,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f253f6d3873fcea50d9f240241f95e30a5942592ea5e4aee8803ca4e7b3b8712"
+}

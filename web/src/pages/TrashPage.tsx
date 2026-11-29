@@ -110,6 +110,16 @@ function TrashItem({ image }: { image: Image }) {
           <span className="muted">{paths.length === 1 ? "Path" : `${paths.length} Paths`}:</span>{" "}
           <code>{paths.join("  ")}</code>
         </p>
+        {image.tags.length > 0 && (
+          <p className="small trash-tags">
+            <span className="muted">{image.tags.length === 1 ? "Tag" : "Tags"}:</span>
+            {image.tags.map((tag) => (
+              <span key={tag} className="tag">
+                {tag}
+              </span>
+            ))}
+          </p>
+        )}
         <p className="muted small">
           Deleted <time title={formatDateTime(image.trashed_at!)}>{formatDate(image.trashed_at!)}</time>{" "}
           · Permanently Deleted on{" "}

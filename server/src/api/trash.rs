@@ -9,6 +9,7 @@ use axum::extract::{Path, Query, State};
 use serde::{Deserialize, Serialize};
 
 use super::images::{DEFAULT_PER_PAGE, ImageView, MAX_PER_PAGE, image_id};
+use super::{Target, TargetRequest};
 use crate::auth::Owner;
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -60,14 +61,22 @@ pub async fn trash_one(
 
 /// `POST /api/v1/trash` with `{"ids": [..]}`: moves Images to the Trash, all
 /// or none (404 if any id is unknown). Answers `{"images": [..]}`.
+///
+/// With `{"filter": {"tag" | "untagged", "q"}}` instead of `ids` it moves
+/// every Image in the Library that matches, however many (the answer lists
+/// them, so they can be Restored by id). A filter that names neither a Tag
+/// nor a search is refused: this never empties the whole Library.
 pub async fn trash_many(
     State(state): State<AppState>,
     _owner: Owner,
-    body: Result<Json<IdsRequest>, JsonRejection>,
+    body: Result<Json<TargetRequest>, JsonRejection>,
 ) -> Result<Json<ImagesResponse>, ApiError> {
-    let ids = ids(body)?;
+    let Json(request) = body.map_err(|e| ApiError::BadRequest(e.body_text()))?;
     let now = state.now().unix_timestamp();
-    let images = trash::trash(&state.db, &ids, now).await?;
+    let images = match request.into_target()? {
+        Target::Ids(ids) => trash::trash(&state.db, &ids, now).await?,
+        Target::Filter(filter) => trash::trash_matching(&state.db, &filter, now).await?,
+    };
     Ok(images_response(&state, images))
 }
 

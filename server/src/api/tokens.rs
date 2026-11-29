@@ -1,5 +1,6 @@
-//! API Tokens: `GET`/`POST /api/v1/tokens` and `DELETE /api/v1/tokens/{id}`
-//! (revoke). Owner session for all; an API Token can't manage tokens.
+//! API Tokens: `GET`/`POST /api/v1/tokens`, `PUT /api/v1/tokens/{id}` (its
+//! Default Tags) and `DELETE /api/v1/tokens/{id}` (revoke). Owner session
+//! for all; an API Token can't manage tokens.
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
@@ -16,6 +17,15 @@ use crate::tokens::{self, ApiToken};
 #[serde(deny_unknown_fields)]
 pub struct CreateRequest {
     pub name: String,
+    /// Tags every Image uploaded with the token will carry.
+    #[serde(default)]
+    pub default_tags: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateRequest {
+    pub default_tags: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -51,13 +61,31 @@ pub async fn create(
     body: Result<Json<CreateRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<CreatedToken>), ApiError> {
     let Json(req) = body.map_err(|e| ApiError::BadRequest(e.body_text()))?;
-    let new = tokens::create(&state.db, &req.name, state.now()).await?;
+    let default_tags = crate::tags::parse_all(&req.default_tags)?;
+    let new = tokens::create(&state.db, &req.name, &default_tags, state.now()).await?;
     Ok((
         StatusCode::CREATED,
         Json(CreatedToken {
             token: new.token,
             secret: new.secret,
         }),
+    ))
+}
+
+/// `PUT /api/v1/tokens/{id}` `{"default_tags": [..]}`: replaces the token's
+/// Default Tags and answers the token. Only uploads from now on get them.
+/// 409 `token_revoked` for a revoked token.
+pub async fn update(
+    State(state): State<AppState>,
+    _owner: Owner,
+    Path(id): Path<String>,
+    body: Result<Json<UpdateRequest>, JsonRejection>,
+) -> Result<Json<ApiToken>, ApiError> {
+    let id: i64 = id.parse().map_err(|_| ApiError::NotFound)?;
+    let Json(req) = body.map_err(|e| ApiError::BadRequest(e.body_text()))?;
+    let default_tags = crate::tags::parse_all(&req.default_tags)?;
+    Ok(Json(
+        tokens::set_default_tags(&state.db, id, &default_tags).await?,
     ))
 }
 

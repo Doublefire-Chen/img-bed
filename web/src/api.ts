@@ -6,31 +6,38 @@ export const APP_VERSION = __APP_VERSION__;
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
+  /** For `tag_exists`: how many Images in the Library carry the existing Tag. */
+  readonly count: number | null;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, count: number | null = null) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.count = count;
   }
 }
 
 async function errorFrom(response: Response): Promise<ApiError> {
   let code = "http_error";
   let message = `${response.status} ${response.statusText}`;
+  let count: number | null = null;
   if (response.status === 413) {
     // A proxy in front of img-bed (e.g. nginx) may refuse before img-bed sees it.
     code = "too_large";
     message = "file is larger than the upload limit";
   }
   try {
-    const data = (await response.json()) as { error?: { code?: string; message?: string } };
+    const data = (await response.json()) as {
+      error?: { code?: string; message?: string; count?: number };
+    };
     code = data.error?.code ?? code;
     message = data.error?.message ?? message;
+    count = data.error?.count ?? null;
   } catch {
     // Not a JSON error body; keep the generic message.
   }
-  return new ApiError(response.status, code, message);
+  return new ApiError(response.status, code, message, count);
 }
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -101,6 +108,21 @@ export interface Image {
   path: string;
   url: string;
   paths: ImagePath[];
+  /** The Image's Tags, in alphabetical order ignoring case. */
+  tags: string[];
+}
+
+/** Maximum Tag name length in characters, as enforced by the server. */
+export const MAX_TAG_LEN = 50;
+/** The most Tags one Image can carry, as enforced by the server. */
+export const MAX_TAGS_PER_IMAGE = 20;
+
+/** The Tags in use in the Library. */
+export interface TagList {
+  /** Most-used first; `count` leaves out Images in the Trash. */
+  tags: { name: string; count: number }[];
+  /** Images in the Library that carry no Tag. */
+  untagged_count: number;
 }
 
 export interface Stats {
@@ -125,10 +147,69 @@ export interface LibraryPage {
 /** Query-key prefix of everything Library-related; invalidate it after a change. */
 export const LIBRARY_KEY = ["library"] as const;
 
-function libraryPage(page: number, perPage: number, search: string): Promise<LibraryPage> {
+/** Query key of the Tag list. Under the Library key: whatever changes Images can change it. */
+export const TAGS_KEY = [...LIBRARY_KEY, "tags"] as const;
+
+/**
+ * Which Images in the Library a listing or bulk action is about: a search
+ * and one Tag (or the Images without any). Everything set must match.
+ */
+export interface LibraryFilter {
+  /** Text in a Path or the original filename; blank for none. */
+  search: string;
+  /** The Tag the Images carry; null for any. */
+  tag: string | null;
+  /** Only Images carrying no Tag (not together with `tag`). */
+  untagged: boolean;
+}
+
+/** Whether the filter narrows the Library at all. */
+export function filterIsActive(filter: LibraryFilter): boolean {
+  return filter.search.trim() !== "" || filter.tag !== null || filter.untagged;
+}
+
+function libraryPage(page: number, perPage: number, filter: LibraryFilter): Promise<LibraryPage> {
   const params = new URLSearchParams({ page: String(page), per_page: String(perPage) });
-  if (search.trim()) params.set("q", search.trim());
+  if (filter.search.trim()) params.set("q", filter.search.trim());
+  if (filter.tag !== null) params.set("tag", filter.tag);
+  else if (filter.untagged) params.set("untagged", "true");
   return request<LibraryPage>("GET", `/images?${params}`);
+}
+
+/** The Images a bulk action is for: these ids, or everything a filter matches. */
+export type Target = { ids: number[] } | { filter: LibraryFilter };
+
+function targetBody(target: Target): Record<string, unknown> {
+  if ("ids" in target) return { ids: target.ids };
+  const { search, tag, untagged } = target.filter;
+  const filter: Record<string, unknown> = {};
+  if (search.trim()) filter.q = search.trim();
+  if (tag !== null) filter.tag = tag;
+  else if (untagged) filter.untagged = true;
+  return { filter };
+}
+
+/** A Tag after a Rename or Merge. */
+export interface RenamedTag {
+  name: string;
+  /** Images in the Library carrying it now. */
+  count: number;
+  merged: boolean;
+}
+
+/** The most Images one request may name by id, as enforced by the server. */
+const MAX_IDS = 1000;
+
+/** Restores Images from the Trash, however many (the server takes 1000 ids at a time). */
+async function restore(ids: number[]): Promise<{ images: Image[] }> {
+  const images: Image[] = [];
+  for (let i = 0; i < ids.length; i += MAX_IDS) {
+    const part = await request<{ images: Image[] }>("POST", "/trash/restore", {
+      ids: ids.slice(i, i + MAX_IDS),
+    });
+    images.push(...part.images);
+  }
+  return { images };
 }
 
 /** A stored file: a new Image, or a Duplicate Upload of an existing one. */
@@ -146,9 +227,14 @@ export type UploadResult =
   | ({ filename: string } & Uploaded)
   | { filename: string; error: { code: string; message: string } };
 
-/** Uploads one file; resolves with its outcome or throws an ApiError. */
-async function uploadFile(file: File): Promise<Uploaded> {
+/**
+ * Uploads one file, with Tags for the new Image (a Duplicate Upload never
+ * gets them); resolves with its outcome or throws an ApiError.
+ */
+async function uploadFile(file: File, tags: readonly string[] = []): Promise<Uploaded> {
   const form = new FormData();
+  // Before the file: the server reads the body as a stream.
+  if (tags.length > 0) form.append(TAGS_FIELD, tags.join(","));
   form.append("file", file, file.name);
   const response = await fetch("/api/v1/images", {
     method: "POST",
@@ -229,6 +315,8 @@ export interface ApiToken {
   last_used_at: number | null;
   /** Unix seconds; null while the token is active. */
   revoked_at: number | null;
+  /** Default Tags: every Image uploaded with the token carries them. */
+  default_tags: string[];
 }
 
 /** A newly created API Token with its secret, which is shown only this once. */
@@ -242,6 +330,8 @@ export const TOKENS_KEY = ["tokens"] as const;
 export const UPLOAD_ENDPOINT = "/api/v1/images";
 /** The multipart field the upload endpoint reads files from. */
 export const UPLOAD_FIELD = "file";
+/** The multipart field the upload endpoint reads Tags (comma-separated) from. */
+export const TAGS_FIELD = "tags";
 
 export const api = {
   info: () => request<Info>("GET", "/info"),
@@ -268,10 +358,27 @@ export const api = {
   removePath: (id: number, path: string) =>
     request<Image>("DELETE", `/images/${id}/paths/${encodePath(path)}`),
   setPrimary: (id: number, path: string) => request<Image>("PUT", `/images/${id}/primary`, { path }),
+  tags: () => request<TagList>("GET", "/tags"),
+  /** Puts a Tag on an Image; an existing Tag keeps its casing. */
+  addTag: (id: number, tag: string) => request<Image>("POST", `/images/${id}/tags`, { tag }),
+  removeTag: (id: number, tag: string) =>
+    request<Image>("DELETE", `/images/${id}/tags/${encodeURIComponent(tag)}`),
+  /** Puts a Tag on Images in the Library; resolves with how many gained it. */
+  addTagTo: (target: Target, tag: string) =>
+    request<{ changed: number }>("POST", "/tags/add", { tag, ...targetBody(target) }),
+  /** Takes a Tag off Images in the Library; resolves with how many lost it. */
+  removeTagFrom: (target: Target, tag: string) =>
+    request<{ changed: number }>("POST", "/tags/remove", { tag, ...targetBody(target) }),
+  /**
+   * Renames a Tag everywhere. Renaming to another existing Tag fails with
+   * `tag_exists` (its `count` set) unless `merge`, which merges the two.
+   */
+  renameTag: (tag: string, name: string, merge: boolean) =>
+    request<RenamedTag>("POST", "/tags/rename", { tag, name, merge }),
   /** Moves Images to the Trash. */
-  trash: (ids: number[]) => request<{ images: Image[] }>("POST", "/trash", { ids }),
+  trash: (target: Target) => request<{ images: Image[] }>("POST", "/trash", targetBody(target)),
   trashPage,
-  restore: (ids: number[]) => request<{ images: Image[] }>("POST", "/trash/restore", { ids }),
+  restore,
   /** Permanently Deletes Images from the Trash. */
   deletePermanently: (ids: number[]) =>
     request<{ deleted: number }>("POST", "/trash/delete", { ids }),
@@ -281,7 +388,11 @@ export const api = {
   previewPathTemplate: (template: string) =>
     request<TemplatePreview>("POST", "/settings/preview", { path_template: template }),
   tokens: () => request<{ tokens: ApiToken[] }>("GET", "/tokens"),
-  createToken: (name: string) => request<CreatedApiToken>("POST", "/tokens", { name }),
+  createToken: (name: string, defaultTags: string[]) =>
+    request<CreatedApiToken>("POST", "/tokens", { name, default_tags: defaultTags }),
+  /** Replaces a token's Default Tags; only uploads from now on get them. */
+  setTokenDefaultTags: (id: number, defaultTags: string[]) =>
+    request<ApiToken>("PUT", `/tokens/${id}`, { default_tags: defaultTags }),
   revokeToken: (id: number) => request<ApiToken>("DELETE", `/tokens/${id}`),
 };
 

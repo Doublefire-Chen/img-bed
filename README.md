@@ -85,17 +85,31 @@ page shows "Already uploaded on <date>" with copy buttons for each Path. If
 that Image is in the Trash, it is Restored with all its Paths and the result
 also has `"restored": true` ("Restored from Trash" on the Upload page).
 
+An upload can name Tags for its new Images: the Upload page has a Tags field
+(kept until cleared), and the API takes a text field `tags`, comma-separated,
+which applies to the file parts after it (send it first; it may be repeated):
+`curl ... -F "tags=test,blog" -F "file=@photo.png" ...`. A name that breaks
+the Tag rules fails the request with 400 `invalid_tag`, more than 20 Tags with
+400 `too_many_tags`. A Duplicate Upload never changes the existing Image's
+Tags. See Tags.
+
 ## Library
 
 The Library page lists every Image not in the Trash, newest first, 60 per
 page, with a search by Path or original filename (a case-insensitive
-substring) and the total Image count and disk usage in its header. Clicking
+substring) and the total Image count and disk usage in its header. Above the
+grid, the Tags in use are shown with their Image counts, plus "Untagged":
+clicking one shows only those Images (one Tag at a time, combined with the
+search); each Image shows its Tags. Clicking
 an Image opens its detail view: preview, size, dimensions, type, SHA-256,
 upload date and every Path with copy buttons, the Primary Path marked.
 
 API (Owner session): `GET /api/v1/images?page=1&per_page=60&q=text` returns
-`images`, `page`, `per_page`, `total` (matches), `pages` and `stats`
-(`image_count`, and `disk_usage` in bytes, which includes the Trash's files);
+`images`, `page`, `per_page`, `total` (matches), `pages` and `stats`. Add
+`tag=name` for the Images carrying a Tag (a Tag no Image carries gives an
+empty page) or `untagged=true` for those carrying none (not both: 400); `q`
+never looks at Tag names. `stats` is `image_count`, and `disk_usage` in
+bytes, which includes the Trash's files, both for the whole Library;
 `GET /api/v1/images/{id}` returns one Image with all its Paths. `GET
 /api/v1/info` also carries `image_count` and `disk_usage` for the Owner.
 
@@ -120,6 +134,60 @@ API (Owner session), each answering the updated Image:
 
 A Path that is not one of the Image's answers 404. The Paths of an Image in
 the Trash can't be changed until it is Restored (409 `image_in_trash`).
+
+## Tags
+
+A Tag is a label the Owner puts on Images to group them; it never affects an
+Image's Paths or what Visitors see. In an Image's detail view the Owner adds
+Tags (with the Tags already in use suggested) and removes them; the Trash
+shows each Image's Tags. An Image can carry up to 20 Tags. Tags can also be
+given at upload and as an API Token's Default Tags.
+
+In the Library, the Images selected on a page can get a Tag or lose one
+together. With a Tag filter or a search active, "Select all N matching" widens
+the selection to every matching Image on all pages, to delete them (to the
+Trash, with Undo), tag them or untag them: filter by `test`, select all,
+Delete. It is never offered for the whole Library. With a Tag filter active
+the Tag can be Renamed; renaming it to the name of another Tag merges the two
+after a confirmation, which can't be undone.
+
+A name is trimmed and runs of whitespace inside become one space; it must then
+be 1–50 characters with no comma. Letter case does not distinguish Tags
+(`Test` and `test` are the same Tag) and a Tag is shown with the casing it was
+first given. A Tag is not created or deleted on its own: it exists while at
+least one Image, trashed ones included, carries it.
+
+API (Owner session):
+
+- Every Image carries `tags`: the names, in alphabetical order ignoring case.
+- `GET /api/v1/tags`: `tags`, each `name` and `count`, most-used first, for
+  every Tag carried by an Image in the Library (Images in the Trash are not
+  counted), and `untagged_count`.
+- `POST /api/v1/images/{id}/tags` with `{"tag": "test"}`: answers the updated
+  Image, unchanged if it carried the Tag already. Errors: 400 `invalid_tag`,
+  400 `too_many_tags`.
+- `DELETE /api/v1/images/{id}/tags/{tag}` (the name percent-encoded): answers
+  the updated Image; 404 when the Image does not carry the Tag.
+
+- `POST /api/v1/tags/add` and `POST /api/v1/tags/remove` with `{"tag":
+  "test", "ids": [..]}` (at most 1000 ids; 404 if one is unknown) or `{"tag":
+  "test", "filter": {"tag": "..", "q": ".."}}` (also `"untagged": true`; every
+  Image in the Library the filter matches): answer `{"changed": n}`, the
+  Images that gained or lost the Tag. Adding is all or nothing: 400
+  `too_many_tags` if one of them is at the limit. A filter must name a Tag,
+  untagged or a search (400 otherwise), so it never means the whole Library.
+- `POST /api/v1/trash` takes the same `filter` in place of `ids` to move every
+  matching Image to the Trash; it answers them in `images`.
+- `POST /api/v1/tags/rename` with `{"tag": "tset", "name": "test"}`: renames
+  the Tag on every Image carrying it, trashed ones included, and in API
+  Tokens' Default Tags; answers `name`, `count` and `merged`. If `name` is
+  another existing Tag: 409 `tag_exists` (the error also has that Tag's `name`
+  and `count`) unless the body has `"merge": true`, which merges the two. 404
+  for a Tag no Image carries.
+
+The Tags of an Image in the Trash can't be changed until it is Restored (409
+`image_in_trash`), and the bulk endpoints leave trashed Images alone; only a
+Rename or Merge reaches them.
 
 ## Trash
 
@@ -172,7 +240,10 @@ Tools such as PicGo, ShareX, Typora or a script upload with an API Token. On
 the API Tokens page, create a named token; its secret (`imgbed_` followed by
 43 characters) is shown once with a copy button and stored only as a SHA-256
 hash. The list shows each token's created, last-used (updated at most once a
-minute) and revoked dates; Revoke stops a token at once. Revoked tokens stay
+minute) and revoked dates; Revoke stops a token at once. A token can have
+Default Tags, set when creating it and editable while it is active: every new
+Image uploaded with the token carries them, on top of the Tags the upload
+itself names. Changing them affects only later uploads. Revoked tokens stay
 listed as revoked, and an active token's name must be unique.
 
 A token can call the upload endpoint and nothing else; every other endpoint
@@ -195,16 +266,21 @@ Custom uploaders (PicGo's web-uploader plugin, ShareX custom uploader, etc.):
 | URL / endpoint | `https://<your host>/api/v1/images`, method `POST` |
 | Header | `Authorization: Bearer <secret>` |
 | Body | `multipart/form-data`, file form name `file` |
+| Tags (optional) | the token's Default Tags; or a text form field `tags` (comma-separated) if the tool can send one before the file |
 | URL in the response (JSON path) | `results[0].image.url` (ShareX: `{json:results[0].image.url}`) |
 
 API (Owner session; a token can't manage tokens):
 
 - `GET /api/v1/tokens`: `tokens`, each `id`, `name`, `created_at`,
-  `last_used_at`, `revoked_at` (unix seconds or null); active first, then
+  `last_used_at`, `revoked_at` (unix seconds or null), `default_tags`; active first, then
   newest first. Never includes secrets.
-- `POST /api/v1/tokens` with `{"name": "..."}` (trimmed, 1–100 characters):
-  201 with the token and its `secret`, the only time it is returned.
+- `POST /api/v1/tokens` with `{"name": "..."}` (trimmed, 1–100 characters)
+  and optionally `"default_tags": ["..."]`: 201 with the token and its
+  `secret`, the only time it is returned. 400 `invalid_tag` or
+  `too_many_tags` for Default Tags that break the Tag rules.
   `token_name_taken` (409) if an active token has that name.
+- `PUT /api/v1/tokens/{id}` with `{"default_tags": ["..."]}`: replaces the
+  Default Tags and answers the token. 409 `token_revoked` for a revoked token.
 - `DELETE /api/v1/tokens/{id}`: revokes it and answers the token.
 
 Tokens are not affected by changing the password (`set-password` or the

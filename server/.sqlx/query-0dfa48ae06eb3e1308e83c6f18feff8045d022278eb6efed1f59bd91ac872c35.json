@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM image_tags\n         WHERE tag_id = (SELECT id FROM tags WHERE name_key = ?)\n           AND image_id IN (SELECT i.id FROM images i\n                            WHERE i.id IN (SELECT value FROM json_each(?))\n                              AND i.trashed_at IS NULL)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "0dfa48ae06eb3e1308e83c6f18feff8045d022278eb6efed1f59bd91ac872c35"
+}

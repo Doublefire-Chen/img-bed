@@ -27,6 +27,9 @@
 //! `app.upload_with_token(..)` and `app.request_with_token(..)` send it as
 //! `Authorization: Bearer`.
 //!
+//! Uploads with text fields (e.g. `tags`) go through `app.upload_parts(..)`
+//! with [`Part`]s.
+//!
 //! The automatic Permanent Delete of the Trash runs on demand with
 //! `app.purge_trash()` (after `app.clock.advance(..)`).
 //!
@@ -348,6 +351,29 @@ impl TestApp {
         .await
     }
 
+    /// Uploads `parts` (files and text fields such as `tags`, in order) to
+    /// `POST /api/v1/images`, with the session or, given a secret, with an
+    /// API Token.
+    pub async fn upload_parts(
+        &self,
+        session: Option<&Session>,
+        token: Option<&str>,
+        parts: &[Part<'_>],
+    ) -> TestResponse {
+        let (content_type, body) = multipart_parts(parts);
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/images")
+            .header(header::CONTENT_TYPE, content_type);
+        if let Some(session) = session {
+            builder = builder.header(header::COOKIE, session.cookie_header());
+        }
+        if let Some(secret) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {secret}"));
+        }
+        self.send(builder.body(Body::from(body)).unwrap()).await
+    }
+
     /// Uploads files to `POST /api/v1/images` with `Authorization: Bearer
     /// <secret>` (an API Token) and no session.
     pub async fn upload_with_token(&self, secret: &str, files: &[(&str, &[u8])]) -> TestResponse {
@@ -564,6 +590,44 @@ async fn write_v5_owner(data_dir: &Path, password: &str) {
         .await
         .unwrap();
     pool.close().await;
+}
+
+/// One part of a `multipart/form-data` upload, for [`multipart_parts`].
+pub enum Part<'a> {
+    /// A `file` part: filename and bytes.
+    File(&'a str, &'a [u8]),
+    /// A text field: name and value (e.g. `tags`).
+    Text(&'a str, &'a str),
+}
+
+/// Builds a `multipart/form-data` body from `parts`, in order.
+pub fn multipart_parts(parts: &[Part<'_>]) -> (String, Vec<u8>) {
+    let boundary = "----img-bed-test-boundary-7MA4YWxkTrZu0gW";
+    let mut body = Vec::new();
+    for part in parts {
+        match part {
+            Part::File(filename, bytes) => {
+                body.extend_from_slice(
+                    format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+                    )
+                    .as_bytes(),
+                );
+                body.extend_from_slice(bytes);
+            }
+            Part::Text(name, value) => {
+                body.extend_from_slice(
+                    format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}"
+                    )
+                    .as_bytes(),
+                );
+            }
+        }
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
 }
 
 /// Builds a `multipart/form-data` body with one `file` part per entry.

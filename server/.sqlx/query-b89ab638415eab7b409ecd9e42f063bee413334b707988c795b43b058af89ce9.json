@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO image_tags (image_id, tag_id)\n         SELECT i.id, t.id FROM images i, tags t\n         WHERE i.id = ? AND i.trashed_at IS NULL AND t.name_key = ?\n         ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "b89ab638415eab7b409ecd9e42f063bee413334b707988c795b43b058af89ce9"
+}

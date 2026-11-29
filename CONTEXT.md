@@ -21,7 +21,7 @@ One uploaded file, kept byte-for-byte as uploaded, plus its record. An Image is 
 _Avoid_: Picture, photo, file, upload
 
 **Duplicate Upload**:
-An upload whose bytes match an existing Image. Nothing new is created; the Owner is told the Image already exists and is shown its Paths.
+An upload whose bytes match an existing Image. Nothing new is created and nothing about the existing Image changes, its Tags included; the Owner is told the Image already exists and is shown its Paths.
 _Avoid_: Re-upload, copy
 
 **Path**:
@@ -44,14 +44,24 @@ The one Path of an Image that the admin area displays and copies by default. Any
 _Avoid_: Canonical URL, main link
 
 **Rename**:
-Informal shorthand for adding a new Path to an Image and removing an old one; not a separate operation.
+Said of a Path: informal shorthand for adding a new Path to an Image and removing an old one; not a separate operation. Said of a Tag: changing the Tag's name on every Image that carries it at once.
+
+**Merge**:
+What happens when a Tag is renamed to the name of another existing Tag: the two become one Tag carried by every Image that had either. It cannot be undone.
+
+**Tag**:
+A label the Owner puts on Images to group them for management. An Image can have any number of Tags; a Tag never affects an Image's Paths or what Visitors see. A Tag is identified by its name regardless of letter case (`Test` and `test` are the same Tag) but is shown with the casing the Owner gave it. A Tag is not created or deleted on its own: it exists for as long as at least one Image (trashed ones included) carries it.
+_Avoid_: Category, album, folder, label
+
+**Default Tags**:
+Tags the Owner attaches to an API Token so that every Image uploaded with that token carries them, on top of any Tags the upload itself names. Changing them affects only future uploads.
 
 **Trash**:
-Where a deleted Image waits for 30 days before it is removed for good. A trashed Image is not served to Visitors but still holds all its Paths, so none of them can be given to another Image.
+Where a deleted Image waits for 30 days before it is removed for good. A trashed Image is not served to Visitors but still holds all its Paths, so none of them can be given to another Image, and keeps its Tags.
 _Avoid_: Recycle bin, archive, soft delete
 
 **Restore**:
-Bringing an Image back from the Trash with all its Paths intact. A Duplicate Upload of a trashed Image restores it.
+Bringing an Image back from the Trash with all its Paths and Tags intact. A Duplicate Upload of a trashed Image restores it.
 
 **Permanent Delete**:
 Removing an Image from the Trash (by the Owner, or automatically after 30 days); its file is erased and its Paths become free.

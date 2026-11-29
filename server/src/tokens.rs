@@ -19,6 +19,7 @@ use sqlx::SqlitePool;
 use time::OffsetDateTime;
 
 use crate::error::ApiError;
+use crate::tags::{self, TagName};
 
 /// Every secret starts with this, so a leaked one is recognisable (e.g. by
 /// secret scanners) and can't be mistaken for a session token.
@@ -43,6 +44,37 @@ pub struct ApiToken {
     pub last_used_at: Option<i64>,
     /// Unix seconds; `null` while the token is active.
     pub revoked_at: Option<i64>,
+    /// The token's Default Tags: every Image uploaded with it carries them.
+    /// In alphabetical order ignoring case.
+    pub default_tags: Vec<String>,
+}
+
+/// An `api_tokens` row without its Default Tags.
+struct TokenRow {
+    id: i64,
+    name: String,
+    created_at: i64,
+    last_used_at: Option<i64>,
+    revoked_at: Option<i64>,
+}
+
+impl TokenRow {
+    fn with_default_tags(self, default_tags: Vec<String>) -> ApiToken {
+        ApiToken {
+            id: self.id,
+            name: self.name,
+            created_at: self.created_at,
+            last_used_at: self.last_used_at,
+            revoked_at: self.revoked_at,
+            default_tags,
+        }
+    }
+}
+
+fn names(tags: &[TagName]) -> Vec<String> {
+    let mut tags: Vec<&TagName> = tags.iter().collect();
+    tags.sort_by(|a, b| a.key().cmp(b.key()));
+    tags.into_iter().map(|t| t.name().to_owned()).collect()
 }
 
 /// A newly created token and its secret, which is never available again.
@@ -84,16 +116,19 @@ fn clean_name(name: &str) -> Result<String, ApiError> {
     Ok(name.to_owned())
 }
 
-/// Creates a token named `name` and returns it with its secret.
+/// Creates a token named `name` with these Default Tags and returns it with
+/// its secret.
 pub async fn create(
     db: &SqlitePool,
     name: &str,
+    default_tags: &[TagName],
     now: OffsetDateTime,
 ) -> Result<NewToken, ApiError> {
     let name = clean_name(name)?;
     let secret = new_secret();
     let secret_hash = hash_secret(&secret);
     let now = now.unix_timestamp();
+    let mut tx = db.begin().await?;
     let id = sqlx::query_scalar!(
         r#"INSERT INTO api_tokens (name, secret_hash, created_at) VALUES (?, ?, ?)
            ON CONFLICT DO NOTHING
@@ -102,13 +137,15 @@ pub async fn create(
         secret_hash,
         now
     )
-    .fetch_optional(db)
+    .fetch_optional(&mut *tx)
     .await?;
     // The only realistic conflict is the active-name index (a 256-bit hash
     // collision is not).
     let Some(id) = id else {
         return Err(ApiError::TokenNameTaken(name));
     };
+    tags::set_token_defaults(&mut tx, id, default_tags).await?;
+    tx.commit().await?;
     Ok(NewToken {
         token: ApiToken {
             id,
@@ -116,6 +153,7 @@ pub async fn create(
             created_at: now,
             last_used_at: None,
             revoked_at: None,
+            default_tags: names(default_tags),
         },
         secret,
     })
@@ -123,22 +161,64 @@ pub async fn create(
 
 /// Every token, active ones first, then newest first.
 pub async fn list(db: &SqlitePool) -> Result<Vec<ApiToken>, ApiError> {
-    Ok(sqlx::query_as!(
-        ApiToken,
+    let rows = sqlx::query_as!(
+        TokenRow,
         r#"SELECT id AS "id!", name, created_at, last_used_at, revoked_at
            FROM api_tokens
            ORDER BY revoked_at IS NOT NULL, created_at DESC, id DESC"#
     )
     .fetch_all(db)
-    .await?)
+    .await?;
+    let mut default_tags = tags::all_token_defaults(db).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let tags = default_tags.remove(&row.id).unwrap_or_default();
+            row.with_default_tags(tags)
+        })
+        .collect())
+}
+
+/// Replaces a token's Default Tags; only uploads from now on get them.
+/// `NotFound` for an unknown id, `TokenRevoked` for a revoked token.
+pub async fn set_default_tags(
+    db: &SqlitePool,
+    id: i64,
+    default_tags: &[TagName],
+) -> Result<ApiToken, ApiError> {
+    // Write first, so the transaction holds the write lock before it reads.
+    let mut tx = db.begin().await?;
+    let row = sqlx::query_as!(
+        TokenRow,
+        // (sqlx takes `revoked_at` for NOT NULL here unless told otherwise.)
+        r#"UPDATE api_tokens SET name = name WHERE id = ?
+           RETURNING id AS "id!", name, created_at,
+                     last_used_at AS "last_used_at?", revoked_at AS "revoked_at?""#,
+        id
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    if row.revoked_at.is_some() {
+        return Err(ApiError::TokenRevoked);
+    }
+    tags::set_token_defaults(&mut tx, id, default_tags).await?;
+    tx.commit().await?;
+    Ok(row.with_default_tags(names(default_tags)))
+}
+
+/// The Default Tags an upload with this token gets.
+pub async fn default_tags(db: &SqlitePool, id: i64) -> Result<Vec<TagName>, ApiError> {
+    let mut conn = db.acquire().await?;
+    tags::token_defaults(&mut conn, id).await
 }
 
 /// Revokes a token; it is refused from now on. Revoking a revoked token
 /// keeps its original date. 404 for an unknown id.
 pub async fn revoke(db: &SqlitePool, id: i64, now: OffsetDateTime) -> Result<ApiToken, ApiError> {
     let now = now.unix_timestamp();
-    sqlx::query_as!(
-        ApiToken,
+    let row = sqlx::query_as!(
+        TokenRow,
         r#"UPDATE api_tokens SET revoked_at = COALESCE(revoked_at, ?)
            WHERE id = ?
            RETURNING id AS "id!", name, created_at, last_used_at, revoked_at"#,
@@ -147,7 +227,9 @@ pub async fn revoke(db: &SqlitePool, id: i64, now: OffsetDateTime) -> Result<Api
     )
     .fetch_optional(db)
     .await?
-    .ok_or(ApiError::NotFound)
+    .ok_or(ApiError::NotFound)?;
+    let default_tags = names(&default_tags(db, id).await?);
+    Ok(row.with_default_tags(default_tags))
 }
 
 /// Finds the active token whose secret is `secret` and records the use.

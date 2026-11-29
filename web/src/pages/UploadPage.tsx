@@ -1,6 +1,8 @@
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "react-router";
 import { type ChangeEvent, type DragEvent, useCallback, useEffect, useRef, useState } from "react";
-import { ApiError, api, LIBRARY_KEY, type Uploaded, isUnauthorized } from "../api";
+import { ApiError, api, LIBRARY_KEY, TAGS_KEY, type Uploaded, isUnauthorized } from "../api";
+import { TagListEditor, tagError } from "../components/TagInput";
 import { CopyAllButtons } from "../components/CopyAllButtons";
 import { CopyButtons } from "../components/CopyButtons";
 import { formatDate, formatDateTime, formatSize, previewSrc } from "../format";
@@ -9,10 +11,30 @@ import { SESSION_KEY } from "../session";
 /** How many files are sent at once. */
 const PARALLEL_UPLOADS = 3;
 
+/** Where the Upload page's Tags are kept while the tab is open. */
+const TAGS_STORAGE_KEY = "img-bed.upload-tags";
+
+function storedTags(): string[] {
+  try {
+    const value: unknown = JSON.parse(window.sessionStorage.getItem(TAGS_STORAGE_KEY) ?? "[]");
+    return Array.isArray(value) ? value.filter((t): t is string => typeof t === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** A file's name, size and the Tags that were set when it was added. */
+interface Base {
+  key: number;
+  name: string;
+  size: number;
+  tags: readonly string[];
+}
+
 type Item =
-  | { key: number; name: string; size: number; status: "waiting" | "uploading" }
-  | { key: number; name: string; size: number; status: "done"; result: Uploaded }
-  | { key: number; name: string; size: number; status: "error"; message: string };
+  | (Base & { status: "waiting" | "uploading" })
+  | (Base & { status: "done"; result: Uploaded })
+  | (Base & { status: "error"; message: string });
 
 function describe(error: unknown): string {
   if (error instanceof ApiError) {
@@ -21,6 +43,9 @@ function describe(error: unknown): string {
         return "Not a supported image. Accepted types are JPEG, PNG, GIF, WebP, AVIF and SVG.";
       case "too_large":
         return error.message.replace(/^file is larger/, "Larger") + ".";
+      case "invalid_tag":
+      case "too_many_tags":
+        return tagError(error);
     }
     return error.message;
   }
@@ -31,7 +56,20 @@ export function UploadPage() {
   const queryClient = useQueryClient();
   const [items, setItems] = useState<Item[]>([]);
   const [dragging, setDragging] = useState(false);
-  const queue = useRef<{ key: number; file: File }[]>([]);
+  const queue = useRef<{ key: number; file: File; tags: readonly string[] }[]>([]);
+  // Tags for every file added while they are set; kept until cleared.
+  const [tags, setTagsState] = useState<string[]>(storedTags);
+  const tagsNow = useRef(tags);
+  const setTags = (next: string[]) => {
+    tagsNow.current = next;
+    setTagsState(next);
+    try {
+      window.sessionStorage.setItem(TAGS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Not kept across pages then; nothing else is lost.
+    }
+  };
+  const existingTags = useQuery({ queryKey: TAGS_KEY, queryFn: api.tags }).data;
   const running = useRef(0);
   const nextKey = useRef(1);
   const input = useRef<HTMLInputElement>(null);
@@ -41,12 +79,12 @@ export function UploadPage() {
 
   const pump = useCallback(() => {
     while (running.current < PARALLEL_UPLOADS && queue.current.length > 0) {
-      const { key, file } = queue.current.shift()!;
+      const { key, file, tags } = queue.current.shift()!;
       running.current += 1;
-      const base = { key, name: file.name, size: file.size };
+      const base = { key, name: file.name || "pasted image", size: file.size, tags };
       update(key, { ...base, status: "uploading" });
       api
-        .uploadFile(file)
+        .uploadFile(file, tags)
         .then((result) => {
           update(key, { ...base, status: "done", result });
           void queryClient.invalidateQueries({ queryKey: LIBRARY_KEY });
@@ -67,8 +105,9 @@ export function UploadPage() {
       const added: Item[] = [];
       for (const file of files) {
         const key = nextKey.current++;
-        queue.current.push({ key, file });
-        added.push({ key, name: file.name || "pasted image", size: file.size, status: "waiting" });
+        const tags = tagsNow.current;
+        queue.current.push({ key, file, tags });
+        added.push({ key, name: file.name || "pasted image", size: file.size, tags, status: "waiting" });
       }
       if (added.length === 0) return;
       // Newest first, so fresh results appear at the top.
@@ -129,6 +168,26 @@ export function UploadPage() {
   return (
     <section>
       <h1>Upload</h1>
+      <div className="upload-tags" role="group" aria-label="Tags for new uploads">
+        <p className="small">
+          <strong>Tags</strong>{" "}
+          <span className="muted">
+            {tags.length > 0
+              ? "put on every new Image uploaded while they are set here."
+              : "to put on new Images (optional)."}
+          </span>
+          {tags.length > 0 && (
+            <button type="button" className="button-small button-quiet" onClick={() => setTags([])}>
+              Clear
+            </button>
+          )}
+        </p>
+        <TagListEditor
+          tags={tags}
+          onChange={setTags}
+          suggestions={(existingTags?.tags ?? []).map((t) => t.name)}
+        />
+      </div>
       <div
         className={`dropzone${dragging ? " dropzone-active" : ""}`}
         onDragOver={onDragOver}
@@ -197,7 +256,9 @@ export function UploadPage() {
                       {item.message}
                     </p>
                   )}
-                  {item.status === "done" && <UploadedLinks name={item.name} result={item.result} />}
+                  {item.status === "done" && (
+                    <UploadedLinks name={item.name} result={item.result} wantedTags={item.tags} />
+                  )}
                 </div>
               </li>
             ))}
@@ -212,7 +273,16 @@ export function UploadPage() {
  * The links of a stored file: its Path for a new Image, or, for a Duplicate
  * Upload, an "Already uploaded" notice and every existing Path (Primary first).
  */
-function UploadedLinks({ name, result }: { name: string; result: Uploaded }) {
+function UploadedLinks({
+  name,
+  result,
+  wantedTags,
+}: {
+  name: string;
+  result: Uploaded;
+  /** The Tags that were set when the file was added. */
+  wantedTags: readonly string[];
+}) {
   const { image } = result;
   const paths = result.duplicate ? image.paths : image.paths.filter((p) => p.is_primary);
   const shown = paths.length > 0 ? paths : [{ path: image.path, url: image.url, is_primary: true }];
@@ -231,6 +301,26 @@ function UploadedLinks({ name, result }: { name: string; result: Uploaded }) {
             <> as {image.original_filename}</>
           )}
           . Nothing new was created; use {shown.length === 1 ? "its existing Path" : "one of its existing Paths"}.
+          {wantedTags.length > 0 && (
+            <>
+              {" "}
+              <strong>
+                {wantedTags.length === 1 ? "The Tag was" : "The Tags were"} not applied
+              </strong>
+              : a Duplicate Upload never changes the Image.{" "}
+              <Link to={`/library/${image.id}`}>Open the Image</Link> to tag it.
+            </>
+          )}
+        </p>
+      )}
+      {image.tags.length > 0 && (
+        <p className="small result-tags">
+          <span className="muted">{image.tags.length === 1 ? "Tag" : "Tags"}:</span>
+          {image.tags.map((tag) => (
+            <span key={tag} className="tag">
+              {tag}
+            </span>
+          ))}
         </p>
       )}
       <ul className="path-links">

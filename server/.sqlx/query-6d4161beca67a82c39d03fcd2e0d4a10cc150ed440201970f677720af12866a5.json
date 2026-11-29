@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT it.image_id, t.name FROM image_tags it JOIN tags t ON t.id = it.tag_id\n         WHERE it.image_id IN (SELECT value FROM json_each(?))\n         ORDER BY t.name_key",
+  "describe": {
+    "columns": [
+      {
+        "name": "image_id",
+        "ordinal": 0,
+        "type_info": "Integer"
+      },
+      {
+        "name": "name",
+        "ordinal": 1,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "6d4161beca67a82c39d03fcd2e0d4a10cc150ed440201970f677720af12866a5"
+}

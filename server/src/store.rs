@@ -17,6 +17,7 @@ use crate::image_type::ImageType;
 use crate::path;
 use crate::path_template::{Template, UploadFacts};
 use crate::state::AppState;
+use crate::tags::TagName;
 
 /// How often a Path Template is rendered again after a collision or a
 /// Reserved Prefix hit before the upload fails. Only a template with almost
@@ -47,6 +48,8 @@ pub struct Image {
     /// Unix seconds; `None` unless the Image is in the Trash.
     pub trashed_at: Option<i64>,
     pub paths: Vec<ImagePath>,
+    /// The Image's Tags, in alphabetical order ignoring case.
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -74,10 +77,14 @@ pub struct Ingested {
 /// upload date and existing Paths) and `duplicate: true`, without writing a
 /// file, drawing a Path or touching the record. If that Image is in the
 /// Trash, it is Restored with all its Paths (`restored: true`).
+///
+/// `tags` are put on a new Image. A Duplicate Upload changes nothing about
+/// the existing Image, so it does not get them.
 pub async fn ingest(
     state: &AppState,
     original_filename: &str,
     bytes: Vec<u8>,
+    tags: &[TagName],
 ) -> Result<Ingested, ApiError> {
     let limit = state.config.upload_limit_bytes;
     if bytes.len() as u64 > limit {
@@ -133,7 +140,7 @@ pub async fn ingest(
         sha256: &sha256,
         uploaded_at: now,
     };
-    match insert_image(state, &record, &facts).await {
+    match insert_image(state, &record, &facts, tags).await {
         Ok(Some(id)) => Ok(Ingested {
             image: find_by_id(&state.db, id)
                 .await?
@@ -169,12 +176,13 @@ struct NewImage<'a> {
     uploaded_at: i64,
 }
 
-/// Inserts the Image and its first (Primary) Path in one transaction.
-/// Returns `None` if an Image with the same hash already exists.
+/// Inserts the Image, its first (Primary) Path and its Tags in one
+/// transaction. Returns `None` if an Image with the same hash already exists.
 async fn insert_image(
     state: &AppState,
     image: &NewImage<'_>,
     facts: &UploadFacts<'_>,
+    tags: &[TagName],
 ) -> Result<Option<i64>, ApiError> {
     let template = crate::settings::path_template(state).await;
     let mut tx = state.db.begin().await?;
@@ -214,6 +222,7 @@ async fn insert_image(
         .await?
         .rows_affected();
         if inserted == 1 {
+            crate::tags::put_on_new_image(&mut tx, id, tags).await?;
             tx.commit().await?;
             return Ok(Some(id));
         }
@@ -272,6 +281,7 @@ pub async fn find_by_id(db: &SqlitePool, id: i64) -> Result<Option<Image>, ApiEr
         uploaded_at: row.uploaded_at,
         trashed_at: row.trashed_at,
         paths,
+        tags: crate::tags::of_image(db, id).await?,
     }))
 }
 
@@ -332,7 +342,7 @@ pub enum PathHolder {
 }
 
 /// `NotFound` for an unknown Image, `ImageInTrash` for a trashed one.
-async fn check_live(db: &SqlitePool, image_id: i64) -> Result<(), ApiError> {
+pub(crate) async fn check_live(db: &SqlitePool, image_id: i64) -> Result<(), ApiError> {
     let trashed_at = sqlx::query_scalar!("SELECT trashed_at FROM images WHERE id = ?", image_id)
         .fetch_optional(db)
         .await?;
@@ -419,6 +429,45 @@ pub async fn set_primary(db: &SqlitePool, image_id: i64, path: &str) -> Result<I
     find_by_id(db, image_id).await?.ok_or(ApiError::NotFound)
 }
 
+/// Which Images in the Library a listing or a bulk action is about. Every
+/// part that is set must match.
+#[derive(Debug, Clone, Default)]
+pub struct Filter {
+    /// Text the original filename or one of the Paths contains (ASCII case
+    /// ignored).
+    pub search: Option<String>,
+    pub tag: TagFilter,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum TagFilter {
+    /// Whatever Tags the Image carries.
+    #[default]
+    Any,
+    /// Images carrying the Tag with this key (see [`crate::tags::TagName::key`]).
+    Tag(String),
+    /// Images carrying no Tag.
+    Untagged,
+}
+
+impl Filter {
+    /// Whether the filter matches the whole Library.
+    pub fn is_everything(&self) -> bool {
+        self.search.is_none() && self.tag == TagFilter::Any
+    }
+
+    /// The filter as query parameters: the `LIKE` pattern, the Tag key and
+    /// whether only untagged Images match.
+    fn params(&self) -> (Option<String>, Option<&str>, bool) {
+        let pattern = self.search.as_deref().map(like_pattern);
+        match &self.tag {
+            TagFilter::Any => (pattern, None, false),
+            TagFilter::Tag(key) => (pattern, Some(key), false),
+            TagFilter::Untagged => (pattern, None, true),
+        }
+    }
+}
+
 /// One page of the Library: live (not trashed) Images, newest first.
 #[derive(Debug)]
 pub struct LibraryPage {
@@ -431,23 +480,31 @@ pub struct LibraryPage {
 /// uploaded in the same second keep a stable order), `limit` at a time from
 /// `offset`.
 ///
-/// `search` keeps only Images whose original filename or any of whose Paths
-/// contains it, ignoring ASCII case. `%`, `_` and `\` in it match literally.
+/// `filter` keeps only the Images it matches. Its search matches Images
+/// whose original filename or any of whose Paths contains the text, ignoring
+/// ASCII case; `%`, `_` and `\` in it match literally.
 pub async fn list_library(
     db: &SqlitePool,
-    search: Option<&str>,
+    filter: &Filter,
     limit: i64,
     offset: i64,
 ) -> Result<LibraryPage, ApiError> {
-    let pattern = search.map(like_pattern);
+    let (pattern, tag, untagged) = filter.params();
     let total = sqlx::query_scalar!(
         r#"SELECT COUNT(*) AS "n!: i64" FROM images i
            WHERE i.trashed_at IS NULL
              AND (?1 IS NULL
                   OR i.original_filename LIKE ?1 ESCAPE '\'
                   OR EXISTS (SELECT 1 FROM paths p
-                             WHERE p.image_id = i.id AND p.path LIKE ?1 ESCAPE '\'))"#,
-        pattern
+                             WHERE p.image_id = i.id AND p.path LIKE ?1 ESCAPE '\'))
+             AND (?2 IS NULL
+                  OR EXISTS (SELECT 1 FROM image_tags it JOIN tags t ON t.id = it.tag_id
+                             WHERE it.image_id = i.id AND t.name_key = ?2))
+             AND (NOT ?3
+                  OR NOT EXISTS (SELECT 1 FROM image_tags it WHERE it.image_id = i.id))"#,
+        pattern,
+        tag,
+        untagged
     )
     .fetch_one(db)
     .await?;
@@ -461,9 +518,16 @@ pub async fn list_library(
                   OR i.original_filename LIKE ?1 ESCAPE '\'
                   OR EXISTS (SELECT 1 FROM paths p
                              WHERE p.image_id = i.id AND p.path LIKE ?1 ESCAPE '\'))
+             AND (?2 IS NULL
+                  OR EXISTS (SELECT 1 FROM image_tags it JOIN tags t ON t.id = it.tag_id
+                             WHERE it.image_id = i.id AND t.name_key = ?2))
+             AND (NOT ?3
+                  OR NOT EXISTS (SELECT 1 FROM image_tags it WHERE it.image_id = i.id))
            ORDER BY i.uploaded_at DESC, i.id DESC
-           LIMIT ?2 OFFSET ?3"#,
+           LIMIT ?4 OFFSET ?5"#,
         pattern,
+        tag,
+        untagged,
         limit,
         offset
     )
@@ -471,6 +535,49 @@ pub async fn list_library(
     .await?;
     let images = with_paths(db, rows).await?;
     Ok(LibraryPage { images, total })
+}
+
+/// The ids of every Image in the Library that `filter` matches, newest
+/// first, as a JSON array (for `json_each`) and their number.
+pub async fn matching_ids(db: &SqlitePool, filter: &Filter) -> Result<(String, usize), ApiError> {
+    let (pattern, tag, untagged) = filter.params();
+    let ids = sqlx::query_scalar!(
+        r#"SELECT i.id AS "id!" FROM images i
+           WHERE i.trashed_at IS NULL
+             AND (?1 IS NULL
+                  OR i.original_filename LIKE ?1 ESCAPE '\'
+                  OR EXISTS (SELECT 1 FROM paths p
+                             WHERE p.image_id = i.id AND p.path LIKE ?1 ESCAPE '\'))
+             AND (?2 IS NULL
+                  OR EXISTS (SELECT 1 FROM image_tags it JOIN tags t ON t.id = it.tag_id
+                             WHERE it.image_id = i.id AND t.name_key = ?2))
+             AND (NOT ?3
+                  OR NOT EXISTS (SELECT 1 FROM image_tags it WHERE it.image_id = i.id))
+           ORDER BY i.uploaded_at DESC, i.id DESC"#,
+        pattern,
+        tag,
+        untagged
+    )
+    .fetch_all(db)
+    .await?;
+    let json = serde_json::to_string(&ids).context("encoding image ids")?;
+    Ok((json, ids.len()))
+}
+
+/// The Images with these ids (a JSON array), newest first; unknown ids are
+/// skipped.
+pub async fn find_many(db: &SqlitePool, ids_json: &str) -> Result<Vec<Image>, ApiError> {
+    let rows = sqlx::query_as!(
+        ImageRow,
+        r#"SELECT id AS "id!", sha256, size, mime, width, height, original_filename,
+                  uploaded_at, trashed_at
+           FROM images WHERE id IN (SELECT value FROM json_each(?))
+           ORDER BY uploaded_at DESC, id DESC"#,
+        ids_json
+    )
+    .fetch_all(db)
+    .await?;
+    with_paths(db, rows).await
 }
 
 /// An `images` row without its Paths.
@@ -486,8 +593,8 @@ pub(crate) struct ImageRow {
     pub trashed_at: Option<i64>,
 }
 
-/// Fetches the Paths of every Image in `rows` (one query) and keeps the
-/// order of `rows`.
+/// Fetches the Paths and Tags of every Image in `rows` (one query each) and
+/// keeps the order of `rows`.
 pub(crate) async fn with_paths(
     db: &SqlitePool,
     rows: Vec<ImageRow>,
@@ -510,10 +617,13 @@ pub(crate) async fn with_paths(
         });
     }
 
+    let mut tags = crate::tags::of_images(db, &ids).await?;
+
     let images = rows
         .into_iter()
         .map(|row| Image {
             paths: paths.remove(&row.id).unwrap_or_default(),
+            tags: tags.remove(&row.id).unwrap_or_default(),
             id: row.id,
             sha256: row.sha256,
             size: row.size,

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE api_token_default_tags SET name = ?, name_key = ? WHERE name_key IN (?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "ee2606e2e6e1ad87c0e837e12ca6b99ad86123ec13b8c5d480b94621cae58da1"
+}

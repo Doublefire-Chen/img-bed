@@ -4,10 +4,13 @@ import {
   type ApiToken,
   api,
   type CreatedApiToken,
+  TAGS_FIELD,
+  TAGS_KEY,
   TOKENS_KEY,
   UPLOAD_ENDPOINT,
   UPLOAD_FIELD,
 } from "../api";
+import { TagListEditor, tagError } from "../components/TagInput";
 import { formatDate, formatDateTime } from "../format";
 import { copyText } from "../links";
 
@@ -74,10 +77,13 @@ export function TokensPage() {
 function CreateTokenForm({ onCreated }: { onCreated: (token: CreatedApiToken) => void }) {
   const queryClient = useQueryClient();
   const [name, setName] = useState("");
+  const [defaultTags, setDefaultTags] = useState<string[]>([]);
+  const suggestions = useTagSuggestions();
   const create = useMutation({
-    mutationFn: () => api.createToken(name.trim()),
+    mutationFn: () => api.createToken(name.trim(), defaultTags),
     onSuccess: (token) => {
       setName("");
+      setDefaultTags([]);
       onCreated(token);
       void queryClient.invalidateQueries({ queryKey: TOKENS_KEY });
     },
@@ -111,9 +117,18 @@ function CreateTokenForm({ onCreated }: { onCreated: (token: CreatedApiToken) =>
       </div>
       {create.isError && (
         <p className="error small" role="alert">
-          {create.error.message}
+          {tagError(create.error).replace("Could not add the Tag: ", "")}
         </p>
       )}
+      <div className="token-default-tags" role="group" aria-label="Default Tags of the new token">
+        <p className="small">
+          <strong>Default Tags</strong>{" "}
+          <span className="muted">
+            (optional): every Image uploaded with the token carries them. You can change them later.
+          </span>
+        </p>
+        <TagListEditor tags={defaultTags} onChange={setDefaultTags} suggestions={suggestions} />
+      </div>
     </form>
   );
 }
@@ -156,6 +171,87 @@ function NewSecret({ token, onDone }: { token: CreatedApiToken; onDone: () => vo
       <div>
         <button type="button" className="button-small button-quiet" onClick={onDone}>
           I've saved it
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** Names of the Tags in use, to suggest as Default Tags. */
+function useTagSuggestions(): string[] {
+  const tags = useQuery({ queryKey: TAGS_KEY, queryFn: api.tags }).data;
+  return (tags?.tags ?? []).map((t) => t.name);
+}
+
+/** A token's Default Tags, with an editor for an active token. */
+function DefaultTags({ token }: { token: ApiToken }) {
+  const queryClient = useQueryClient();
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState<string[]>(token.default_tags);
+  const suggestions = useTagSuggestions();
+  const save = useMutation({
+    mutationFn: () => api.setTokenDefaultTags(token.id, draft),
+    onSuccess: () => {
+      setEditing(false);
+      void queryClient.invalidateQueries({ queryKey: TOKENS_KEY });
+    },
+  });
+  const isRevoked = token.revoked_at !== null;
+
+  if (!editing) {
+    return (
+      <p className="small token-tags">
+        <span className="muted">Default Tags:</span>
+        {token.default_tags.length === 0 && <span className="muted">none</span>}
+        {token.default_tags.map((tag) => (
+          <span key={tag} className="tag">
+            {tag}
+          </span>
+        ))}
+        {!isRevoked && (
+          <button
+            type="button"
+            className="button-small button-quiet"
+            onClick={() => {
+              setDraft(token.default_tags);
+              save.reset();
+              setEditing(true);
+            }}
+          >
+            Edit
+          </button>
+        )}
+      </p>
+    );
+  }
+  return (
+    <div className="confirm confirm-neutral" aria-label={`Default Tags of ${token.name}`}>
+      <p className="small">
+        Default Tags of <strong>{token.name}</strong>: every Image uploaded with it from now on
+        carries them. Images already uploaded keep the Tags they have.
+      </p>
+      <TagListEditor tags={draft} onChange={setDraft} suggestions={suggestions} emptyText="No Default Tags." />
+      {save.isError && (
+        <p className="error small" role="alert">
+          {tagError(save.error).replace("Could not add the Tag: ", "")}
+        </p>
+      )}
+      <div className="copy-buttons">
+        <button
+          type="button"
+          className="button-small button-primary"
+          disabled={save.isPending}
+          onClick={() => save.mutate()}
+        >
+          {save.isPending ? "Saving…" : "Save"}
+        </button>
+        <button
+          type="button"
+          className="button-small button-quiet"
+          disabled={save.isPending}
+          onClick={() => setEditing(false)}
+        >
+          Cancel
         </button>
       </div>
     </div>
@@ -211,6 +307,7 @@ function TokenItem({ token }: { token: ApiToken }) {
           </button>
         )}
       </div>
+      {(!isRevoked || token.default_tags.length > 0) && <DefaultTags token={token} />}
       {confirming && (
         <div className="confirm" role="alertdialog" aria-label="Revoke API Token">
           <p className="small">
@@ -270,6 +367,12 @@ function UsageHelp() {
         <dd>
           <code>multipart/form-data</code>, file field <code>{UPLOAD_FIELD}</code> (repeat it for
           several files)
+        </dd>
+        <dt>Tags</dt>
+        <dd>
+          Optional text field <code>{TAGS_FIELD}</code>, comma-separated and before the files (
+          <code>-F "{TAGS_FIELD}=test,blog"</code>), for the new Images; they come on top of the
+          token's Default Tags. A Duplicate Upload never changes an Image's Tags.
         </dd>
         <dt>Link</dt>
         <dd>

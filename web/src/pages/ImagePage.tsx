@@ -1,9 +1,19 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router";
-import { ApiError, api, type Image, imageFileSrc, type ImagePath, LIBRARY_KEY } from "../api";
+import {
+  ApiError,
+  api,
+  type Image,
+  imageFileSrc,
+  type ImagePath,
+  LIBRARY_KEY,
+  MAX_TAGS_PER_IMAGE,
+  TAGS_KEY,
+} from "../api";
 import { CopyButtons } from "../components/CopyButtons";
 import { DeleteConfirm } from "../components/DeleteConfirm";
+import { TagInput } from "../components/TagInput";
 import { formatDate, formatDateTime, formatSize, previewSrc } from "../format";
 
 function imageKey(id: number) {
@@ -102,6 +112,7 @@ function ImageDetail({ image, libraryLink }: { image: Image; libraryLink: string
           </dd>
         </dl>
 
+        <TagsSection image={image} readOnly={inTrash} />
         <PathsSection image={image} readOnly={inTrash} />
       </div>
     </div>
@@ -114,7 +125,7 @@ function DeleteAction({ image, libraryLink }: { image: Image; libraryLink: strin
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const trash = useMutation({
-    mutationFn: () => api.trash([image.id]),
+    mutationFn: () => api.trash({ ids: [image.id] }),
     onSuccess: (result) => {
       const updated = result.images[0];
       if (updated) queryClient.setQueryData(imageKey(image.id), updated);
@@ -227,8 +238,9 @@ function TrashActions({ image }: { image: Image }) {
 }
 
 /**
- * After a Path change: show the Image the server answered with, and refetch
- * the rest of the Library (Primary Paths and search results may have moved).
+ * After a Path or Tag change: show the Image the server answered with, and
+ * refetch the rest of the Library (Primary Paths, search results and the Tag
+ * list may have moved).
  */
 function useImageUpdate() {
   const queryClient = useQueryClient();
@@ -239,6 +251,82 @@ function useImageUpdate() {
       predicate: (q) => q.queryKey[1] !== "image" || q.queryKey[2] !== image.id,
     });
   };
+}
+
+/** The Image's Tags as chips, each removable, and a field to add one. */
+function TagsSection({ image, readOnly }: { image: Image; readOnly: boolean }) {
+  const update = useImageUpdate();
+  const existing = useQuery({ queryKey: TAGS_KEY, queryFn: api.tags, enabled: !readOnly });
+  const add = useMutation({
+    mutationFn: (tag: string) => api.addTag(image.id, tag),
+    onSuccess: update,
+  });
+  const remove = useMutation({
+    mutationFn: (tag: string) => api.removeTag(image.id, tag),
+    onSuccess: update,
+  });
+  // Suggest the Tags in use that this Image does not carry yet.
+  const carried = new Set(image.tags);
+  const suggestions = (existing.data?.tags ?? [])
+    .map((t) => t.name)
+    .filter((name) => !carried.has(name));
+  const full = image.tags.length >= MAX_TAGS_PER_IMAGE;
+
+  return (
+    <section className="detail-tags" aria-labelledby="tags-heading">
+      <div className="section-header">
+        <h2 id="tags-heading">
+          Tags <span className="muted small">({image.tags.length})</span>
+        </h2>
+      </div>
+      {image.tags.length > 0 ? (
+        <ul className="tags">
+          {image.tags.map((tag) => (
+            <li key={tag} className="tag">
+              <span>{tag}</span>
+              {!readOnly && (
+                <button
+                  type="button"
+                  className="tag-remove"
+                  aria-label={`Remove Tag ${tag}`}
+                  title="Remove this Tag from the Image"
+                  disabled={remove.isPending}
+                  onClick={() => {
+                    add.reset();
+                    remove.mutate(tag);
+                  }}
+                >
+                  ×
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="muted small">No Tags.</p>
+      )}
+      {remove.isError && (
+        <p className="error small" role="alert">
+          Could not remove the Tag: {remove.error.message}
+        </p>
+      )}
+      {readOnly ? (
+        <p className="muted small">Restore the Image to change its Tags.</p>
+      ) : full ? (
+        <p className="muted small">An Image can carry at most {MAX_TAGS_PER_IMAGE} Tags.</p>
+      ) : (
+        <TagInput
+          suggestions={suggestions}
+          onAdd={(tag) => add.mutateAsync(tag)}
+          pending={add.isPending}
+          error={add.error}
+          onEdit={() => {
+            if (add.isError) add.reset();
+          }}
+        />
+      )}
+    </section>
+  );
 }
 
 /** The Image's Paths, Primary first, with copy buttons and Path management. */

@@ -46,6 +46,8 @@ pub struct ImageView {
     pub path: String,
     pub url: String,
     pub paths: Vec<PathView>,
+    /// The Image's Tags, in alphabetical order ignoring case.
+    pub tags: Vec<String>,
 }
 
 impl ImageView {
@@ -79,6 +81,7 @@ impl ImageView {
             path: primary.0,
             url: primary.1,
             paths,
+            tags: image.tags,
         }
     }
 }
@@ -109,6 +112,13 @@ pub enum UploadResult {
 /// `POST /api/v1/images`: upload one or more files as `multipart/form-data`
 /// (every part with a filename, or named `file`, is a file).
 ///
+/// A text part named `tags` holds Tags, separated by commas, for the new
+/// Images made from the file parts after it (the body is read as a stream,
+/// so send it first); it may be repeated. With an API Token they come on top
+/// of its Default Tags. A name that breaks the rules fails the request there
+/// with 400 `invalid_tag`, more than the limit with 400 `too_many_tags`. A
+/// Duplicate Upload never changes the existing Image's Tags.
+///
 /// The only endpoint an API Token (`Authorization: Bearer`) may call; it
 /// also accepts the Owner's session.
 ///
@@ -118,13 +128,22 @@ pub enum UploadResult {
 /// body also carries that failure as the usual top-level `error`.
 pub async fn upload(
     State(state): State<AppState>,
-    _uploader: Uploader,
+    uploader: Uploader,
     multipart: Result<Multipart, MultipartRejection>,
 ) -> Result<Response, ApiError> {
     let mut multipart = multipart.map_err(|e| ApiError::BadRequest(e.body_text()))?;
     let limit = state.config.upload_limit_bytes;
     let too_large = || ApiError::TooLarge {
         limit_mb: limit / (1024 * 1024),
+    };
+
+    // What new Images get: the token's Default Tags, plus the `tags` fields
+    // read so far.
+    let mut tags = match &uploader {
+        Uploader::ApiToken { token_id } => {
+            crate::tokens::default_tags(&state.db, *token_id).await?
+        }
+        Uploader::Owner(_) => Vec::new(),
     };
 
     let mut results = Vec::new();
@@ -137,6 +156,10 @@ pub async fn upload(
     {
         let is_file = field.file_name().is_some() || field.name() == Some("file");
         if !is_file {
+            if field.name() == Some("tags") {
+                let text = field.text().await.map_err(|e| multipart_error(e, limit))?;
+                crate::tags::merge(&mut tags, crate::tags::parse_list(&text)?)?;
+            }
             continue;
         }
         let filename = field.file_name().unwrap_or_default().to_owned();
@@ -159,7 +182,7 @@ pub async fn upload(
         let outcome = if oversize {
             Err(too_large())
         } else {
-            store::ingest(&state, &filename, bytes).await
+            store::ingest(&state, &filename, bytes, &tags).await
         };
         match outcome {
             Ok(ingested) => {
@@ -228,6 +251,12 @@ pub struct ListQuery {
     /// Keeps Images whose original filename or any Path contains this text
     /// (ASCII case ignored). Blank means no search.
     q: Option<String>,
+    /// Keeps Images carrying this Tag (letter case ignored). A Tag no Image
+    /// carries gives an empty page.
+    tag: Option<String>,
+    /// Keeps Images carrying no Tag. Not together with `tag`.
+    #[serde(default)]
+    untagged: bool,
 }
 
 #[derive(Serialize)]
@@ -235,7 +264,7 @@ pub struct ListResponse {
     pub images: Vec<ImageView>,
     pub page: i64,
     pub per_page: i64,
-    /// Images matching the search across all pages.
+    /// Images matching the search and Tag filter across all pages.
     pub total: i64,
     /// Pages for `total` at `per_page` (0 when nothing matches).
     pub pages: i64,
@@ -243,7 +272,8 @@ pub struct ListResponse {
     pub stats: store::Stats,
 }
 
-/// `GET /api/v1/images?page=&per_page=&q=`: the Library, newest first.
+/// `GET /api/v1/images?page=&per_page=&q=&tag=&untagged=`: the Library,
+/// newest first, optionally only the Images matching a search and a Tag.
 ///
 /// Offset paging by page number: the Owner jumps between numbered pages,
 /// and the Library changes rarely enough that an upload shifting a page by
@@ -264,9 +294,14 @@ pub async fn list(
             "per_page must be between 1 and {MAX_PER_PAGE}"
         )));
     }
-    let search = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
+    let filter = super::FilterRequest {
+        tag: query.tag,
+        untagged: query.untagged,
+        q: query.q,
+    }
+    .into_filter()?;
     let offset = (page - 1).saturating_mul(per_page);
-    let result = store::list_library(&state.db, search, per_page, offset).await?;
+    let result = store::list_library(&state.db, &filter, per_page, offset).await?;
     let stats = store::stats(&state.db).await?;
     let public_url = &state.config.public_url;
     Ok(Json(ListResponse {

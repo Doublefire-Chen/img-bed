@@ -31,7 +31,7 @@ pub fn permanent_delete_at(trashed_at: i64) -> i64 {
 }
 
 /// The distinct ids of a request, checked for size.
-fn distinct_ids(ids: &[i64]) -> Result<(String, usize), ApiError> {
+pub(crate) fn distinct_ids(ids: &[i64]) -> Result<(String, usize), ApiError> {
     let set: BTreeSet<i64> = ids.iter().copied().collect();
     if set.is_empty() {
         return Err(ApiError::BadRequest(
@@ -68,6 +68,28 @@ pub async fn trash(db: &SqlitePool, ids: &[i64], now: i64) -> Result<Vec<Image>,
     }
     tx.commit().await?;
     find_all(db, ids).await
+}
+
+/// Moves every Image in the Library that `filter` matches to the Trash at
+/// `now`, however many there are. Returns them, newest first.
+pub async fn trash_matching(
+    db: &SqlitePool,
+    filter: &store::Filter,
+    now: i64,
+) -> Result<Vec<Image>, ApiError> {
+    let (json, found) = store::matching_ids(db, filter).await?;
+    if found == 0 {
+        return Ok(Vec::new());
+    }
+    sqlx::query!(
+        "UPDATE images SET trashed_at = ?
+         WHERE id IN (SELECT value FROM json_each(?)) AND trashed_at IS NULL",
+        now,
+        json,
+    )
+    .execute(db)
+    .await?;
+    store::find_many(db, &json).await
 }
 
 /// Restores Images from the Trash with all their Paths. Images that are not

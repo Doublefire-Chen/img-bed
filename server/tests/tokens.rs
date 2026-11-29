@@ -97,7 +97,14 @@ async fn creating_a_token_returns_its_secret_once_and_listing_never_shows_it() {
         keys.sort();
         assert_eq!(
             keys,
-            ["created_at", "id", "last_used_at", "name", "revoked_at"]
+            [
+                "created_at",
+                "default_tags",
+                "id",
+                "last_used_at",
+                "name",
+                "revoked_at"
+            ]
         );
     }
 

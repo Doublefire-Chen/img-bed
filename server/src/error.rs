@@ -63,12 +63,26 @@ pub enum ApiError {
     /// Removing the Path would leave the Image without one.
     #[error("/{0} is the Image's only Path and cannot be removed")]
     LastPath(String),
-    /// The Paths of a trashed Image can't be changed.
-    #[error("the Image is in the Trash; Restore it to change its Paths")]
+    /// The Paths and Tags of a trashed Image can't be changed.
+    #[error("the Image is in the Trash; Restore it to change its Paths or Tags")]
     ImageInTrash,
+    /// A Tag name the Owner typed in breaks the Tag name rules.
+    #[error("{0}")]
+    InvalidTag(#[from] crate::tags::TagError),
+    /// The Image would carry more Tags than allowed.
+    #[error("an Image can carry at most {} Tags", crate::tags::MAX_TAGS_PER_IMAGE)]
+    TooManyTags,
     /// Permanent Delete is only for Images in the Trash.
     #[error("{} not in the Trash; move {} to the Trash first", if *.0 == 1 { "1 Image is" } else { "some Images are" }, if *.0 == 1 { "it" } else { "them" })]
     NotInTrash(usize),
+    /// Renaming a Tag to the name of another existing Tag, without asking
+    /// for a Merge. `count` is how many Images in the Library carry that
+    /// other Tag.
+    #[error("the Tag {name:?} already exists; renaming to it merges the two Tags")]
+    TagExists { name: String, count: i64 },
+    /// A revoked API Token can't be changed.
+    #[error("the API Token has been revoked and can't be changed")]
+    TokenRevoked,
     /// An active API Token already has this name.
     #[error("an active API Token is already named {0:?}")]
     TokenNameTaken(String),
@@ -105,7 +119,11 @@ impl ApiError {
             Self::PathTaken { .. } => (StatusCode::CONFLICT, "path_taken"),
             Self::LastPath(_) => (StatusCode::CONFLICT, "last_path"),
             Self::ImageInTrash => (StatusCode::CONFLICT, "image_in_trash"),
+            Self::InvalidTag(_) => (StatusCode::BAD_REQUEST, "invalid_tag"),
+            Self::TooManyTags => (StatusCode::BAD_REQUEST, "too_many_tags"),
             Self::NotInTrash(_) => (StatusCode::CONFLICT, "not_in_trash"),
+            Self::TagExists { .. } => (StatusCode::CONFLICT, "tag_exists"),
+            Self::TokenRevoked => (StatusCode::CONFLICT, "token_revoked"),
             Self::TokenNameTaken(_) => (StatusCode::CONFLICT, "token_name_taken"),
             Self::InvalidTemplate(e) => {
                 use crate::path_template::TemplateError;
@@ -153,7 +171,11 @@ impl IntoResponse for ApiError {
             tracing::error!("internal error: {e:#}");
         }
         let (status, code) = self.status_and_code();
-        let body = json!({ "error": { "code": code, "message": self.to_string() } });
+        let mut body = json!({ "error": { "code": code, "message": self.to_string() } });
+        if let Self::TagExists { name, count } = &self {
+            body["error"]["name"] = json!(name);
+            body["error"]["count"] = json!(count);
+        }
         let mut response = (status, Json(body)).into_response();
         if matches!(self, Self::InvalidToken) {
             response.headers_mut().insert(

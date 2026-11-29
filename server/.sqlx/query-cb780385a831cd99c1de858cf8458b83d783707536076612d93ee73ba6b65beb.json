@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM api_token_default_tags WHERE token_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "cb780385a831cd99c1de858cf8458b83d783707536076612d93ee73ba6b65beb"
+}

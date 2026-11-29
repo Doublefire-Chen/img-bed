@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT t.name AS \"name!\", COUNT(*) AS \"count!: i64\"\n           FROM tags t\n           JOIN image_tags it ON it.tag_id = t.id\n           JOIN images i ON i.id = it.image_id\n           WHERE i.trashed_at IS NULL\n           GROUP BY t.id\n           ORDER BY COUNT(*) DESC, t.name_key",
+  "describe": {
+    "columns": [
+      {
+        "name": "name!",
+        "ordinal": 0,
+        "type_info": "Text"
+      },
+      {
+        "name": "count!: i64",
+        "ordinal": 1,
+        "type_info": "Integer"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "b8d5c67be4fd222c0ab012c25134d16cc4a6b746d5d2a04a7a1b6da2ea1966a3"
+}

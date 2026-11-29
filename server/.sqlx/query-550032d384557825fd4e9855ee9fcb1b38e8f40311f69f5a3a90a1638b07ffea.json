@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO api_token_default_tags (token_id, name, name_key) VALUES (?, ?, ?)\n             ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "550032d384557825fd4e9855ee9fcb1b38e8f40311f69f5a3a90a1638b07ffea"
+}

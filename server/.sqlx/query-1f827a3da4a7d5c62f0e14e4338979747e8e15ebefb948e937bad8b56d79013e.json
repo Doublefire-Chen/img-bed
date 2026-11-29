@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO image_tags (image_id, tag_id)\n                 SELECT image_id, ? FROM image_tags WHERE tag_id = ?\n                 ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "1f827a3da4a7d5c62f0e14e4338979747e8e15ebefb948e937bad8b56d79013e"
+}

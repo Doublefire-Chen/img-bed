@@ -1,0 +1,20 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT t.name FROM image_tags it JOIN tags t ON t.id = it.tag_id\n         WHERE it.image_id = ? ORDER BY t.name_key",
+  "describe": {
+    "columns": [
+      {
+        "name": "name",
+        "ordinal": 0,
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e5365712a828b79a10aa833e8c467067d0f924c42ab47929e937d37d7ab57a11"
+}
